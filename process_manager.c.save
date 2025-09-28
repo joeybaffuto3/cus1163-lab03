@@ -1,0 +1,157 @@
+// process_manager.c
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <sys/wait.h>
+#include <sys/types.h>
+
+#include "process_manager.h"
+
+#define NUM_PER_PRODUCER 5
+#define DEFAULT_NUM_PAIRS 2
+
+// --- helpers ---
+static void producer(int write_fd, int start, int count) {
+    printf("Producer (PID: %d) starting...\n", getpid());
+    fflush(stdout);
+
+    for (int i = 0; i < count; i++) {
+        int value = start + i;
+        if (write(write_fd, &value, sizeof(value)) != (ssize_t)sizeof(value)) {
+            perror("Producer write");
+            close(write_fd);
+            _exit(1);
+        }
+        printf("Producer: Sent number %d\n", value);
+        fflush(stdout);
+    }
+    printf("Producer: Finished sending %d numbers\n", count);
+    fflush(stdout);
+    close(write_fd);
+    _exit(0);
+}
+
+static void consumer(int read_fd) {
+    printf("Consumer (PID: %d) starting...\n", getpid());
+    fflush(stdout);
+
+    int sum = 0;
+    for (;;) {
+        int value;
+        ssize_t n = read(read_fd, &value, sizeof(value));
+        if (n == 0) break;                 // EOF
+        if (n < 0) { perror("Consumer read"); close(read_fd); _exit(1); }
+        if (n != (ssize_t)sizeof(value)) { fprintf(stderr,"Partial read\n"); close(read_fd); _exit(1); }
+
+        sum += value;
+        printf("Consumer: Received %d, running sum: %d\n", value, sum);
+        fflush(stdout);
+    }
+    printf("Consumer: Final sum: %d\n", sum);
+    fflush(stdout);
+    close(read_fd);
+    _exit(0);
+}
+
+// --- Option 1: single pair ---
+int run_basic_demo(void) {
+    printf("\nStarting basic producer-consumer demonstration...\n");
+    printf("Parent process (PID: %d) creating children...\n", getpid());
+    fflush(stdout);
+
+    // pipe
+    int fd[2];
+    if (pipe(fd) == -1) { perror("pipe"); return -1; }
+
+    // fork producer
+    pid_t prod = fork();
+    if (prod < 0) { perror("fork producer"); close(fd[0]); close(fd[1]); return -1; }
+    if (prod == 0) {               // child: producer
+        close(fd[0]);              // close read end
+        producer(fd[1], 1, NUM_PER_PRODUCER);
+    }
+    printf("Created producer child (PID: %d)\n", prod);
+    fflush(stdout);
+
+    // fork consumer
+    pid_t cons = fork();
+    if (cons < 0) {
+        perror("fork consumer");
+        close(fd[0]); close(fd[1]);
+        int st; waitpid(prod, &st, 0);
+        return -1;
+    }
+    if (cons == 0) {               // child: consumer
+        close(fd[1]);              // close write end
+        consumer(fd[0]);
+    }
+    printf("Created consumer child (PID: %d)\n", cons);
+    fflush(stdout);
+
+    // parent: close both ends, wait children
+    close(fd[0]); close(fd[1]);
+
+    int status;
+    if (waitpid(prod, &status, 0) != -1) {
+        if (WIFEXITED(status))
+            printf("Producer child (PID: %d) exited with status %d\n", prod, WEXITSTATUS(status));
+        else if (WIFSIGNALED(status))
+            printf("Producer child (PID: %d) terminated by signal %d\n", prod, WTERMSIG(status));
+    }
+
+    if (waitpid(cons, &status, 0) != -1) {
+        if (WIFEXITED(status))
+            printf("Consumer child (PID: %d) exited with status %d\n", cons, WEXITSTATUS(status));
+        else if (WIFSIGNALED(status))
+            printf("Consumer child (PID: %d) terminated by signal %d\n", cons, WTERMSIG(status));
+    }
+
+    return 0;
+}
+
+// --- Option 2: multiple pairs ---
+int run_multiple_pairs(void) {
+    printf("\nRunning multiple producer-consumer pairs...\n");
+    printf("Parent creating %d producer-consumer pairs...\n\n", DEFAULT_NUM_PAIRS);
+    fflush(stdout);
+
+    const int pairs = DEFAULT_NUM_PAIRS;
+    pid_t *children = calloc(pairs * 2, sizeof(pid_t));
+    if (!children) { perror("calloc"); return -1; }
+    int ci = 0;
+
+    for (int i = 0; i < pairs; i++) {
+        printf("=== Pair %d ===\n", i + 1);
+        fflush(stdout);
+
+        int fd[2];
+        if (pipe(fd) == -1) { perror("pipe"); free(children); return -1; }
+
+        int start = i * NUM_PER_PRODUCER + 1;
+
+        pid_t p = fork();                   // producer
+        if (p < 0) { perror("fork producer"); close(fd[0]); close(fd[1]); free(children); return -1; }
+        if (p == 0) { close(fd[0]); producer(fd[1], start, NUM_PER_PRODUCER); }
+        children[ci++] = p;
+
+        pid_t c = fork();                   // consumer
+        if (c < 0) { perror("fork consumer"); close(fd[0]); close(fd[1]); int st; waitpid(p,&st,0); free(children); return -1; }
+        if (c == 0) { close(fd[1]); consumer(fd[0]); }
+        children[ci++] = c;
+
+        close(fd[0]); close(fd[1]);         // parent closes both ends for this pair
+    }
+
+    int status;
+    for (int k = 0; k < ci; k++) {
+        pid_t pid = children[k];
+        if (waitpid(pid, &status, 0) == -1) { perror("waitpid"); continue; }
+        if (WIFEXITED(status))
+            printf("Child (PID: %d) exited with status %d\n", pid, WEXITSTATUS(status));
+        else if (WIFSIGNALED(status))
+            printf("Child (PID: %d) terminated by signal %d\n", pid, WTERMSIG(status));
+    }
+
+    free(children);
+    return 0;
+}
